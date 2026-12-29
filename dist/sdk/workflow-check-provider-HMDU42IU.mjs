@@ -1,7 +1,7 @@
 import {
   WorkflowCheckProvider,
   init_workflow_check_provider
-} from "./chunk-TAS7RLEI.mjs";
+} from "./chunk-XGLZCPIF.mjs";
 import "./chunk-H2ZWNJJO.mjs";
 import "./chunk-VPPBOKBQ.mjs";
 import "./chunk-CJOR327M.mjs";
@@ -35,4 +35,4 @@ init_workflow_check_provider();
 export {
   WorkflowCheckProvider
 };
-//# sourceMappingURL=workflow-check-provider-G4KYXLXZ.mjs.map
+//# sourceMappingURL=workflow-check-provider-HMDU42IU.mjs.map
