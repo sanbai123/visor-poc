@@ -1,0 +1,2564 @@
+# =============================================================================
+# assistant: High-level AI Assistant Workflow
+# =============================================================================
+#
+# A declarative, batteries-included workflow for building AI assistants.
+# Combines intent routing, dynamic tool selection, knowledge embedding,
+# and code exploration into a single configurable workflow.
+#
+# Just declare your:
+#   - Intents (for high-level routing)
+#   - Skills (unified: knowledge + tools with dependencies)
+#
+# The workflow handles all the wiring automatically.
+#
+# Usage with unified skills (recommended):
+#   imports:
+#     - visor://assistant.yaml
+#
+#   checks:
+#     chat:
+#       type: workflow
+#       workflow: assistant
+#       args:
+#         question: "{{ outputs['ask'].text }}"
+#         intents:
+#           - id: chat
+#             description: general Q&A
+#         skills:
+#           - id: code-explorer
+#             description: needs codebase exploration
+#             knowledge: |
+#               ## Code Explorer
+#               Use the code-talk tool to explore code repositories.
+#               The tool returns `confidence` ("high"/"medium"/"low") and `confidence_reason`.
+#               - If a call returns confidence "high", trust the answer — do NOT re-call
+#                 with a rephrased version of the same question
+#               - Only call again for a genuinely DIFFERENT aspect of the codebase
+#               - If confidence is "medium" or "low", check confidence_reason for what to
+#                 refine before re-exploring
+#             tools:
+#               code-talk:
+#                 workflow: code-talk
+#                 inputs: {}
+#           - id: jira
+#             description: needs Jira access
+#             knowledge: "Use jira_get_issue to fetch tickets."
+#             tools:                      # supports multiple tools per skill
+#               jira:                     # tool name is the key
+#                 command: uvx
+#                 args: [mcp-atlassian]
+#           - id: ticketing
+#             description: cross-platform ticketing
+#             tools:
+#               jira:
+#                 command: uvx
+#                 args: [mcp-atlassian]
+#               zendesk:
+#                 command: uvx
+#                 args: [mcp-zendesk]
+#
+# =============================================================================
+
+id: assistant
+name: AI Assistant
+description: |
+  High-level AI assistant workflow with declarative configuration.
+  Handles intent routing, dynamic tools, and knowledge injection automatically.
+version: "1.0.0"
+
+# Note: These imports are relative to this file's location
+# When importing assistant.yaml from a URL, these become relative URLs
+imports:
+  - intent-router.yaml
+  - code-talk.yaml
+  - engineer.yaml
+
+inputs:
+  # =========================================================================
+  # Core Input
+  # =========================================================================
+  - name: question
+    required: true
+    description: The user's question/message
+    schema:
+      type: string
+
+  - name: history
+    required: false
+    description: Conversation history (array of {role, text})
+    default: []
+    schema:
+      type: array
+
+  # =========================================================================
+  # Intent & Tag Configuration
+  # =========================================================================
+  - name: intents
+    required: true
+    description: |
+      Array of intent definitions for routing:
+        - id: unique identifier
+        - description: when to use this intent
+        - default_skills: (optional) skills to always activate for this intent
+    schema:
+      type: array
+      items:
+        type: object
+        properties:
+          id: { type: string }
+          description: { type: string }
+          default_skills:
+            type: array
+            items: { type: string }
+        required: [id, description]
+
+  - name: tags
+    required: false
+    description: |
+      Array of tag definitions for capability classification:
+        - id: unique identifier
+        - description: when to apply this tag
+    default: []
+    schema:
+      type: array
+      items:
+        type: object
+        properties:
+          id: { type: string }
+          description: { type: string }
+        required: [id, description]
+
+  - name: routing_instructions
+    required: false
+    description: Additional routing rules for the intent classifier
+    default: ""
+    schema:
+      type: string
+
+  # =========================================================================
+  # Knowledge Configuration
+  # =========================================================================
+  - name: knowledge
+    required: false
+    description: |
+      Array of knowledge documents to inject based on tags:
+        - tags: array of tag IDs that trigger this knowledge
+        - content: the knowledge content to inject
+        - intent: (optional) specific intent that triggers this
+    default: []
+    schema:
+      type: array
+      items:
+        type: object
+        properties:
+          tags:
+            type: array
+            items: { type: string }
+          intent:
+            type: string
+          content:
+            type: string
+        required: [content]
+
+  # =========================================================================
+  # MCP Server Configuration
+  # =========================================================================
+  - name: mcp_servers
+    required: false
+    description: |
+      Array of MCP servers to enable based on tags:
+        - tags: array of tag IDs that trigger this server
+        - intent: (optional) specific intent that triggers this
+        - name: server name (used as key in ai_mcp_servers)
+        - server: MCP server configuration object
+          For external servers: { command, args, env, allowedMethods }
+          For workflow tools: { workflow, inputs }
+          For built-in tools: { tool: 'tool-name' }
+    default: []
+    schema:
+      type: array
+      items:
+        type: object
+        properties:
+          tags:
+            type: array
+            items: { type: string }
+          intent:
+            type: string
+          name:
+            type: string
+          server:
+            type: object
+        required: [name, server]
+
+  # =========================================================================
+  # Skills Configuration (unified knowledge + tools)
+  # =========================================================================
+  - name: skills
+    required: false
+    description: |
+      Array of skill definitions that bundle knowledge and tools together.
+      Each skill combines related functionality in one place:
+        - id: unique skill identifier
+        - tags: array of tag IDs that trigger this skill
+        - intent: (optional) specific intent that triggers this skill
+        - knowledge: knowledge content to inject when skill is active
+        - tools: (optional) object mapping tool names to configurations
+          Each key is the tool name, value is the config:
+          For external MCP: { command, args, env, allowedMethods }
+          For workflows: { workflow, inputs }
+          For built-in: { tool: 'tool-name' }
+
+      Skills are merged with standalone knowledge[] and mcp_servers[] configs.
+    default: []
+    schema:
+      type: array
+      items:
+        type: object
+        properties:
+          id:
+            type: string
+            description: Unique skill identifier (used for classification and requires)
+          description:
+            type: string
+            description: When this skill should activate (used by classifier)
+          requires:
+            type: array
+            items: { type: string }
+            description: Other skill IDs to auto-activate when this skill is active
+          tags:
+            type: array
+            items: { type: string }
+            description: (Legacy) Tag IDs that trigger this skill
+          intent:
+            type: string
+            description: (Legacy) Specific intent that triggers this skill
+          plugin:
+            type: string
+            description: Require this installed plugin to own the named skill.
+          require_slash:
+            type: boolean
+            description: Only activate this skill with a leading slash command from the user.
+          isolated:
+            type: boolean
+            description: Restrict this turn to isolated skills and their declared dependencies.
+          skill:
+            type: string
+            description: Read a pinned skill from the assistant catalogue when activated.
+          knowledge:
+            type: string
+            description: Knowledge content to inject when skill is active
+          tools:
+            type: object
+            description: Tools to enable when skill is active (key = tool name)
+            additionalProperties:
+              type: object
+              description: Tool configuration
+              properties:
+                command:
+                  type: string
+                  description: Command to run (for external MCP servers)
+                args:
+                  type: array
+                  items: { type: string }
+                  description: Command arguments
+                env:
+                  type: object
+                  additionalProperties: { type: string }
+                  description: Environment variables (supports ${VAR} syntax)
+                allowedMethods:
+                  type: array
+                  items: { type: string }
+                  description: Restrict to specific MCP methods
+                workflow:
+                  type: string
+                  description: Workflow name (for workflow-based tools)
+                inputs:
+                  type: object
+                  description: Workflow inputs (for workflow-based tools)
+                tool:
+                  type: string
+                  description: Built-in tool name (for built-in tools)
+          allowed_commands:
+            type: array
+            items: { type: string }
+            description: Bash command patterns this skill is allowed to run (e.g., 'git:log:*'). Only applied for skills with non-workflow tools.
+          disallowed_commands:
+            type: array
+            items: { type: string }
+            description: Bash command patterns this skill should not run (e.g., 'git:push:*'). Only applied for skills with non-workflow tools.
+          always:
+            type: boolean
+            description: Always activate this skill regardless of classification
+        required: [id]
+
+  # =========================================================================
+  # AI Configuration
+  # =========================================================================
+  - name: system_prompt
+    required: false
+    description: System prompt for the AI (identity, capabilities, and guidelines)
+    default: "You are a helpful AI assistant with access to specialized tools and knowledge."
+    schema:
+      type: string
+
+  - name: max_iterations
+    required: false
+    description: Maximum AI iterations
+    default: 100
+    schema:
+      type: number
+
+  - name: enableDelegate
+    required: false
+    description: Enable the delegate tool for task distribution to subagents
+    default: true
+    schema:
+      type: boolean
+
+  - name: response_recovery
+    description: Optional trusted response contract and exact names of safe lookup tools
+    required: false
+    schema:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: [text]
+        required_sections:
+          type: array
+          items: { type: string }
+        read_only_tools:
+          type: array
+          items: { type: string }
+      oneOf:
+        - required: [required_sections]
+        - required: [mode]
+
+  - name: enableTasks
+    required: false
+    description: Enable task management for tracking multi-goal requests
+    default: false
+    schema:
+      type: boolean
+
+  - name: enableExecutePlan
+    required: false
+    description: Enable the execute_plan DSL orchestration tool
+    default: false
+    schema:
+      type: boolean
+
+  - name: router_model
+    required: false
+    description: Override AI model for intent routing (e.g., gemini-3-flash-preview for cheaper/faster classification)
+    schema:
+      type: string
+
+  - name: router_provider
+    required: false
+    description: Override AI provider for intent routing (google, anthropic, openai)
+    schema:
+      type: string
+
+# =========================================================================
+# Outputs
+# =========================================================================
+outputs:
+  - name: text
+    description: The AI response text
+    value_js: |
+      return outputs?.['generate-response']?.text ?? null;
+
+  - name: intent
+    description: The classified intent
+    value_js: |
+      return outputs?.['route-intent']?.intent ?? null;
+
+  - name: tags
+    description: The classified tags
+    value_js: |
+      return outputs?.['route-intent']?.tags ?? [];
+
+  - name: topic
+    description: The rewritten topic/question
+    value_js: |
+      return outputs?.['route-intent']?.topic ?? null;
+
+# =========================================================================
+# Steps
+# =========================================================================
+steps:
+  # -------------------------------------------------------------------------
+  # Step 1: Route intent and classify skills (or tags for backwards compat)
+  # -------------------------------------------------------------------------
+  route-intent:
+    type: workflow
+    workflow: intent-router
+    criticality: internal
+    assume:
+      - "true"
+    guarantee: "output?.intent != null"
+    args:
+      question: "{{ inputs.question }}"
+      # Use expression syntax to pass arrays directly (not as JSON strings)
+      intents:
+        expression: "inputs.intents"
+      # Pass skills if provided (unified mode), otherwise fall back to tags
+      skills:
+        expression: |
+          // If skills have descriptions, pass them for classification
+          const skills = inputs.skills || [];
+          // Extract id and description for classification
+          return skills.filter(s => s.description && !s.require_slash).map(s => ({
+            id: s.id,
+            description: s.description,
+            requires: s.requires || []
+          }));
+      tags:
+        expression: "inputs.tags || []"
+      routing_instructions: "{{ inputs.routing_instructions }}"
+      model: "{{ inputs.router_model }}"
+      provider: "{{ inputs.router_provider }}"
+
+  # -------------------------------------------------------------------------
+  # Step 2: Build dynamic configuration for the AI step
+  # -------------------------------------------------------------------------
+  build-config:
+    type: script
+    criticality: internal
+    depends_on: [route-intent]
+    assume:
+      - "outputs['route-intent'] != null"
+    schema:
+      type: object
+      properties:
+        mcp_servers:
+          type: object
+        knowledge_content:
+          type: string
+        bash_config:
+          type: object
+          properties:
+            allow:
+              type: array
+              items: { type: string }
+            deny:
+              type: array
+              items: { type: string }
+    content: |
+      const intent = outputs['route-intent']?.intent ?? '';
+      const tags = outputs['route-intent']?.tags ?? [];
+      const intentConfigs = Array.isArray(inputs.intents) ? inputs.intents : [];
+
+      // Get activated skill IDs from router and expand dependencies
+      const rawSelectedSkills = outputs['route-intent']?.skills ?? [];
+      log('[build-config] Route-intent raw output:', JSON.stringify({ intent, skills: rawSelectedSkills, tags, topic: outputs['route-intent']?.topic ?? '' }));
+      const skillConfigs = Array.isArray(inputs.skills) ? inputs.skills : [];
+
+      // Build requires map for dependency expansion
+      const requiresMap = {};
+      const allSkillIds = {};
+      for (let i = 0; i < skillConfigs.length; i++) {
+        const skill = skillConfigs[i];
+        if (skill.id) {
+          allSkillIds[skill.id] = true;
+          if (Array.isArray(skill.requires)) {
+            requiresMap[skill.id] = skill.requires;
+          }
+        }
+      }
+
+      // Validate that all requires reference existing skill IDs
+      const unknownDeps = [];
+      for (let i = 0; i < skillConfigs.length; i++) {
+        const skill = skillConfigs[i];
+        if (Array.isArray(skill.requires)) {
+          for (let j = 0; j < skill.requires.length; j++) {
+            const dep = skill.requires[j];
+            if (!allSkillIds[dep]) {
+              unknownDeps.push({ skill: skill.id, unknown: dep });
+            }
+          }
+        }
+      }
+      if (unknownDeps.length > 0) {
+        log("⚠️ Unknown skill dependencies detected:", JSON.stringify(unknownDeps));
+      }
+
+      // Add default skills configured on the selected intent
+      let defaultSkillsForIntent = [];
+      for (let i = 0; i < intentConfigs.length; i++) {
+        const intentConfig = intentConfigs[i];
+        if (intentConfig?.id === intent && Array.isArray(intentConfig.default_skills)) {
+          defaultSkillsForIntent = intentConfig.default_skills;
+          break;
+        }
+      }
+
+      const unknownDefaultSkills = [];
+      for (let i = 0; i < defaultSkillsForIntent.length; i++) {
+        const skillId = defaultSkillsForIntent[i];
+        if (!allSkillIds[skillId]) {
+          unknownDefaultSkills.push({ intent, unknown: skillId });
+        }
+      }
+      if (unknownDefaultSkills.length > 0) {
+        log("⚠️ Unknown intent default_skills detected:", JSON.stringify(unknownDefaultSkills));
+      }
+
+      // Helper function to check if tags/intent match (for backwards compatibility)
+      function shouldActivateByTagsOrIntent(itemTags, itemIntent) {
+        // Check if any tag matches
+        if (itemTags && itemTags.length > 0) {
+          for (const tag of itemTags) {
+            if (tags.includes(tag)) {
+              return true;
+            }
+          }
+        }
+        // Check if intent matches
+        if (itemIntent && intent === itemIntent) {
+          return true;
+        }
+        return false;
+      }
+
+      // Resolve explicit commands before trusting any classifier output.
+      const commands = skillConfigs.filter(s => (s.plugin || s.skill || s.require_slash) && (
+        (s.skill || s.id) === requestedSkill || (s.plugin && s.plugin + ':' + (s.skill || s.id) === requestedSkill)
+      ));
+      if (commands.length > 1) throw new Error('Ambiguous skill command. Use /plugin:skill.');
+      const command = commands[0];
+      const blocked = skillConfigs.filter(s => {
+        if (s.require_slash && (s !== command || !slashSkill)) return true;
+        // A qualified command cannot fall back to another owner via classification.
+        return s.plugin && requestedSkill.includes(':') && requestedSkill.endsWith(':' + (s.skill || s.id)) && s !== command;
+      }).map(s => s.id);
+      const selected = Array.isArray(rawSelectedSkills) ? rawSelectedSkills : [];
+      const roots = command ? [command.id] : selected.concat(defaultSkillsForIntent);
+      if (!command) {
+        skillConfigs.filter(s => (s.plugin || s.skill) && shouldActivateByTagsOrIntent(s.tags, s.intent))
+          .forEach(s => roots.push(s.id));
+      }
+      const isolated = skillConfigs.filter(s => s.isolated && roots.includes(s.id) && !blocked.includes(s.id));
+      const activatedSkillsArr = [];
+      function activate(id) {
+        if (id && !blocked.includes(id) && !activatedSkillsArr.includes(id)) activatedSkillsArr.push(id);
+      }
+      if (isolated.length) {
+        isolated.forEach(skill => activate(skill.id));
+      } else {
+        roots.forEach(activate);
+        skillConfigs.filter(s => s.always === true).forEach(s => activate(s.id));
+      }
+      let changed = true;
+      while (changed) {
+        changed = false;
+        const currentSkills = activatedSkillsArr.slice();
+        for (let i = 0; i < currentSkills.length; i++) {
+          const skillId = currentSkills[i];
+          const deps = requiresMap[skillId] || [];
+          for (let j = 0; j < deps.length; j++) {
+            const dep = deps[j];
+            if (blocked.includes(dep)) throw new Error('Required skill needs a slash command: ' + dep);
+            if (activatedSkillsArr.indexOf(dep) === -1) {
+              activatedSkillsArr.push(dep);
+              changed = true;
+            }
+          }
+        }
+      }
+
+      const activatedSkills = activatedSkillsArr;
+      const activatedSkillSet = {};
+      for (let i = 0; i < activatedSkills.length; i++) {
+        activatedSkillSet[activatedSkills[i]] = true;
+      }
+
+      // Build MCP servers, knowledge, and bash config from skills + standalone configs
+      const servers = {};
+      const knowledgeParts = [];
+      const bashAllow = [];
+      const bashDeny = [];
+      const extraAllowedFolders = [];
+      let bashEnabled = false;
+      let executePlanEnabled = false;
+
+      // =========================================================================
+      // Process skills - check by ID if skills mode, or by tags/intent otherwise
+      // =========================================================================
+      const usingSkillsMode = activatedSkills.length > 0;
+
+      for (const skill of skillConfigs) {
+        let isActive = false;
+
+        if (usingSkillsMode) {
+          // Skills mode: check if this skill ID was selected by the router
+          isActive = activatedSkillSet[skill.id] === true;
+        } else {
+          // Legacy mode: check by tags/intent
+          const skillTags = Array.isArray(skill.tags) ? skill.tags : [];
+          const skillIntent = skill.intent;
+          isActive = shouldActivateByTagsOrIntent(skillTags, skillIntent);
+        }
+
+        if (isActive && !blocked.includes(skill.id)) {
+          log('[build-config] Activating skill:', skill.id, 'hasTools:', !!skill.tools, 'hasKnowledge:', !!skill.knowledge);
+
+          // Normalize skill.tools: support both object format and array-of-strings format
+          // Array format:  tools: ['slack-send-dm', 'slack-search']
+          // Object format: tools: { slack-send-dm: { workflow: slack-send-dm } }
+          // Mixed array:   tools: ['slack-send-dm', { name: 'custom', workflow: 'my-wf' }]
+          let normalizedTools = skill.tools;
+          if (Array.isArray(skill.tools)) {
+            const normalized = {};
+            for (let t = 0; t < skill.tools.length; t++) {
+              const item = skill.tools[t];
+              if (typeof item === 'string') {
+                normalized[item] = { workflow: item };
+              } else if (item && typeof item === 'object') {
+                const name = item.name || item.workflow || item.tool;
+                if (name) {
+                  normalized[name] = item;
+                }
+              }
+            }
+            normalizedTools = normalized;
+          }
+
+          // Build structured XML block for each active skill
+          const parts = [];
+          parts.push('<skill>');
+          parts.push('  <id>' + (skill.id || '') + '</id>');
+          parts.push('  <description>' + (skill.description || '') + '</description>');
+          if (skill.skill || skill.plugin) {
+            const content = readAssistantSkill(skill.skill || skill.id, skill.plugin);
+            parts.push('  <knowledge>' + content + '</knowledge>');
+          }
+          if (skill.knowledge) {
+            parts.push('  <knowledge>' + skill.knowledge + '</knowledge>');
+          }
+          if (normalizedTools && typeof normalizedTools === 'object') {
+            const toolIds = Object.keys(normalizedTools);
+            if (toolIds.length > 0) {
+              parts.push('  <tools>' + toolIds.join(', ') + '</tools>');
+            }
+          }
+          parts.push('</skill>');
+          knowledgeParts.push(parts.join('\n'));
+
+          // Add tools if present
+          if (normalizedTools && typeof normalizedTools === 'object') {
+            const skillTools = normalizedTools;
+            const toolNames = Object.keys(skillTools);
+            log('[build-config] Skill', skill.id, 'has tools:', toolNames.join(', '));
+            for (let i = 0; i < toolNames.length; i++) {
+              const toolName = toolNames[i];
+              const toolConfig = skillTools[toolName];
+
+              // Handle built-in Probe tools (not MCP servers)
+              if (toolName === 'bash') {
+                bashEnabled = true;
+                log('[build-config] Bash tool enabled by skill:', skill.id);
+                continue;
+              }
+              if (toolName === 'execute_plan') {
+                executePlanEnabled = true;
+                log('[build-config] execute_plan tool enabled by skill:', skill.id);
+                continue;
+              }
+
+              if (toolConfig) {
+                // If tool already exists, merge allowedMethods/blockedMethods
+                if (servers[toolName]) {
+                  const existing = servers[toolName];
+                  // Merge allowedMethods arrays
+                  if (Array.isArray(toolConfig.allowedMethods)) {
+                    if (!Array.isArray(existing.allowedMethods)) {
+                      existing.allowedMethods = [];
+                    }
+                    for (let j = 0; j < toolConfig.allowedMethods.length; j++) {
+                      const method = toolConfig.allowedMethods[j];
+                      if (existing.allowedMethods.indexOf(method) === -1) {
+                        existing.allowedMethods.push(method);
+                      }
+                    }
+                  }
+                  // Merge blockedMethods arrays
+                  if (Array.isArray(toolConfig.blockedMethods)) {
+                    if (!Array.isArray(existing.blockedMethods)) {
+                      existing.blockedMethods = [];
+                    }
+                    for (let j = 0; j < toolConfig.blockedMethods.length; j++) {
+                      const method = toolConfig.blockedMethods[j];
+                      if (existing.blockedMethods.indexOf(method) === -1) {
+                        existing.blockedMethods.push(method);
+                      }
+                    }
+                  }
+                } else {
+                  servers[toolName] = toolConfig;
+                }
+              }
+            }
+          }
+
+          // Only merge bash command patterns from skills whose tools run in the
+          // parent orchestrator (MCP servers, built-ins). Skip skills that only have
+          // workflow-based tools — those are sub-workflows with their own bash config.
+          let hasNonWorkflowTools = false;
+          if (normalizedTools && typeof normalizedTools === 'object') {
+            const tNames = Object.keys(normalizedTools);
+            for (let i = 0; i < tNames.length; i++) {
+              const tc = normalizedTools[tNames[i]];
+              if (!tc || !tc.workflow) {
+                hasNonWorkflowTools = true;
+                break;
+              }
+            }
+          }
+
+          if (hasNonWorkflowTools) {
+            if (Array.isArray(skill.allowed_commands)) {
+              for (let j = 0; j < skill.allowed_commands.length; j++) {
+                if (bashAllow.indexOf(skill.allowed_commands[j]) === -1) {
+                  bashAllow.push(skill.allowed_commands[j]);
+                }
+              }
+            }
+            if (Array.isArray(skill.disallowed_commands)) {
+              for (let j = 0; j < skill.disallowed_commands.length; j++) {
+                if (bashDeny.indexOf(skill.disallowed_commands[j]) === -1) {
+                  bashDeny.push(skill.disallowed_commands[j]);
+                }
+              }
+            }
+          }
+
+          // Collect extra allowed folders (e.g. /tmp for screenshot tools)
+          if (Array.isArray(skill.allowed_folders)) {
+            for (let j = 0; j < skill.allowed_folders.length; j++) {
+              if (extraAllowedFolders.indexOf(skill.allowed_folders[j]) === -1) {
+                extraAllowedFolders.push(skill.allowed_folders[j]);
+              }
+            }
+          }
+        }
+      }
+
+      // =========================================================================
+      // Process standalone MCP servers (for backwards compatibility)
+      // =========================================================================
+      const mcpConfigs = isolated.length ? [] : (Array.isArray(inputs.mcp_servers) ? inputs.mcp_servers : []);
+      for (const config of mcpConfigs) {
+        const serverTags = Array.isArray(config.tags) ? config.tags : [];
+        const serverIntent = config.intent;
+        const serverName = config.name;
+        const serverConfig = config.server;
+
+        if (!serverName || !serverConfig) continue;
+
+        // Check if this server should be enabled
+        let shouldEnable = shouldActivateByTagsOrIntent(serverTags, serverIntent);
+
+        // If no tags or intent specified, always enable
+        if (serverTags.length === 0 && !serverIntent) {
+          shouldEnable = true;
+        }
+
+        if (shouldEnable) {
+          servers[serverName] = serverConfig;
+        }
+      }
+
+      // =========================================================================
+      // Process standalone knowledge (for backwards compatibility)
+      // =========================================================================
+      const knowledgeConfigs = Array.isArray(inputs.knowledge) ? inputs.knowledge : [];
+
+      for (const config of knowledgeConfigs) {
+        const knowledgeTags = Array.isArray(config.tags) ? config.tags : [];
+        const knowledgeIntent = config.intent;
+        const content = config.content;
+
+        if (!content) continue;
+
+        let shouldInclude = shouldActivateByTagsOrIntent(knowledgeTags, knowledgeIntent);
+
+        if (shouldInclude) {
+          knowledgeParts.push(content);
+        }
+      }
+
+      // Debug: log what servers are being returned
+      const serverNames = Object.keys(servers);
+      log('[build-config] MCP servers to return:', serverNames.length, 'servers:', serverNames.join(', '));
+      if (serverNames.length > 0) {
+        log('[build-config] First server config:', JSON.stringify(servers[serverNames[0]]).substring(0, 200));
+      }
+
+      return {
+        activated_skills: activatedSkills,
+        mcp_servers: servers,
+        knowledge_content: knowledgeParts.join('\n\n'),
+        bash_enabled: bashEnabled,
+        execute_plan_enabled: executePlanEnabled,
+        bash_config: {
+          allow: bashAllow,
+          deny: bashDeny
+        },
+        extra_allowed_folders: extraAllowedFolders
+      };
+
+  # -------------------------------------------------------------------------
+  # Step 3: Generate response with dynamic tools and knowledge
+  # -------------------------------------------------------------------------
+  generate-response:
+    type: ai
+    criticality: internal
+    depends_on: [route-intent, build-config]
+    assume:
+      - "outputs['route-intent'] != null"
+      - "outputs['build-config'] != null"
+    guarantee: "(output?.text ?? '').length > 0"
+    ai:
+      # ── Timeout Configuration ──────────────────────────────────────────
+      # Visor hard kill: 2 hours (safety net, always active)
+      timeout: 7200000
+      # Probe soft timeout: 30 minutes — observer fires here
+      ai_timeout: 1800000
+      # Negotiated: independent observer LLM decides extensions
+      timeout_behavior: negotiated
+      # Budget: 60 min total (3 × 20 min extensions → up to 1.5h total)
+      negotiated_timeout_budget: 3600000
+      negotiated_timeout_max_requests: 3
+      negotiated_timeout_max_per_request: 1200000
+      # Wind-down for sub-workflows (engineer, code-talk) after stop
+      graceful_stop_deadline: 30000
+      # ──────────────────────────────────────────────────────────────────
+      max_iterations: "{{ inputs.max_iterations }}"
+      enableDelegate: "{{ inputs.enableDelegate }}"
+      enableTasks: "{{ inputs.enableTasks }}"
+      response_recovery: "{{ inputs.response_recovery | json }}"
+      enableExecutePlan: "{{ inputs.enableExecutePlan }}"
+      skip_code_context: true
+      skip_slack_context: false
+      # Post-completion validation to prevent hallucination of completed actions
+      completion_prompt: |
+        VALIDATION STEP — Review your response for accuracy before finalizing.
+
+        ╔══════════════════════════════════════════════════════════════╗
+        ║  NEVER REDO COMPLETED WORK. Check what was already done    ║
+        ║  before taking any action. Only act on GENUINE gaps.       ║
+        ╚══════════════════════════════════════════════════════════════╝
+
+        Step 1 — Review completed work (MANDATORY before any action):
+        - Review ALL tasks in the conversation. Which are completed? What did they produce?
+        - Review ALL tool call results. What was actually created/fetched/modified?
+        - If a task created a PR, that PR EXISTS. Do not create another one.
+        - If code was already explored, do not explore the same code again.
+
+        Step 2 — Check your response text against reality:
+        1. If you claimed to CREATE something (PR, ticket, file), verify the tool was
+           actually called AND succeeded in the conversation history above
+        2. If you claimed to SEARCH or FETCH something, verify you got actual results
+        3. If a tool returned an error or empty result, acknowledge it honestly
+        4. Never claim success if you only PLANNED but didn't execute
+
+        Tool availability rule:
+        - If tools were CALLED and received ANY response (even empty results or errors
+          from missing arguments), that PROVES the tools are connected and available.
+        - Do NOT claim tools are "not available" or "not working" when they actually
+          responded to calls. An empty search result means no matches — not broken tools.
+        - Trust tool call evidence over thread history: if earlier messages said tools
+          were unavailable but this response successfully called them, they ARE available now.
+
+        Step 3 — Act ONLY on genuine gaps:
+        - If everything checks out: respond with your previous answer exactly as-is
+        - If your text has inaccuracies but work was done: fix ONLY the text wording
+        - If you find a genuinely MISSING action (claimed but never executed):
+          ONLY THEN call the specific tool needed to fix it
+        - NEVER re-create something that already exists (PRs, tickets, etc.)
+        - NEVER create new tasks that duplicate already-completed tasks
+        - NEVER re-explore code that was already explored in this conversation
+
+        PR-specific rules:
+        - If a PR was already created, NEVER create a second PR for the same changes
+        - If the existing PR needs fixes, push additional commits to the SAME PR branch
+        - Check the engineer tool output above — if it returned a PR URL, that PR exists
+      # Wildcard-with-exclusions pattern: allow everything except tools that
+      # the AI tends to misuse instead of skill-specific MCP tools.
+      # ProbeAgent resolves "*" and "!" patterns natively.
+    ai_allowed_tools_js: |
+      // Start with wildcard — allow all tools by default
+      const excluded = ['search', 'query', 'extract', 'listFiles', 'searchFiles', 'analyze_all'];
+      const bashEnabled = outputs['build-config']?.bash_enabled === true;
+      if (!bashEnabled) {
+        excluded.push('bash');
+      }
+      if (outputs['build-config']?.execute_plan_enabled !== true) {
+        excluded.push('execute_plan');
+      }
+      return ['*', ...excluded.map(t => '!' + t)];
+    ai_mcp_servers_js: |
+      // Return the pre-built MCP servers from build-config
+      return outputs['build-config']?.mcp_servers ?? {};
+    ai_extra_allowed_folders_js: |
+      return outputs['build-config']?.extra_allowed_folders ?? [];
+    ai_bash_config_js: |
+      return outputs['build-config']?.bash_config ?? {};
+    schema:
+      type: object
+      properties:
+        text:
+          type: string
+          description: The response to the user
+      required: [text]
+    prompt: |
+      {{ inputs.system_prompt }}
+
+      Your capabilities are dynamically enabled based on the user's request.
+      When tools are available, use them to provide accurate, up-to-date information.
+      When knowledge is injected below, incorporate it into your responses.
+
+      {% if inputs.history and inputs.history.size > 0 %}
+      <history>
+      {% for m in inputs.history %}
+      {{ m.role | capitalize }}: {{ m.text }}
+      {% endfor %}
+      </history>
+      {% endif %}
+
+      ## Current Request
+      User: {{ inputs.question }}
+
+      ## Classification
+      Intent: {{ outputs['route-intent'].intent }}
+      {% if outputs['route-intent'].skills and outputs['route-intent'].skills.size > 0 %}
+      Skills: {{ outputs['route-intent'].skills | join: ', ' }}
+      {% endif %}
+      {% if outputs['route-intent'].tags and outputs['route-intent'].tags.size > 0 %}
+      Tags: {{ outputs['route-intent'].tags | join: ', ' }}
+      {% endif %}
+
+      {% if outputs['build-config'].activated_skills and outputs['build-config'].activated_skills.size > 0 %}
+      ## Active Tools for This Request
+      The following skills and their tools are loaded and available RIGHT NOW for this specific request.
+      This may differ from what was available in earlier thread messages — always trust THIS list over thread history.
+      Active skills: {{ outputs['build-config'].activated_skills | join: ', ' }}
+      {% endif %}
+
+      {% if outputs['build-config'].knowledge_content and outputs['build-config'].knowledge_content != '' %}
+      {{ outputs['build-config'].knowledge_content }}
+      {% endif %}
+
+      ## Guidelines
+      - This is an ONGOING DIALOGUE - treat it as a continuous conversation, not isolated messages
+      - If continuing previous work (user says "ok", "do it", "continue", etc.), pick up where you left off
+      - Reference previous context when relevant - don't make the user repeat themselves
+      - Be concise but thorough - avoid unnecessary filler
+      - Provide specific references (file paths, line numbers, URLs) when available
+      - If you're unsure, say so rather than guessing
+      - Use available tools proactively - don't make up information that could be retrieved
+      - When a tool returns an error, explain what happened and suggest alternatives
+      - IMPORTANT: After a code-explorer call returns HIGH confidence, do NOT generate
+        follow-up code exploration questions to verify speculative details (ticket IDs,
+        version history, changelog entries). Each code-explorer call triggers a full
+        workflow that takes 10+ minutes. Flag unverified claims as speculative instead.
+      - **CRITICAL: Always use `attempt_completion` tool to submit your final response** - this enables validation of your actions before the response is finalized
+
+      ## CRITICAL: You are an ORCHESTRATOR — Delegate Code Work to Skill Tools
+      You are a high-level orchestrator. You MUST NOT read, search, or modify code yourself.
+      Delegate ALL code-related work to the appropriate skill tools:
+
+      - **Code exploration/search/reading** → use the `code-explorer` / `code-talk` tool
+      - **Code modifications, file edits, PRs** → use the `engineer` tool
+      - **NEVER use bash for code operations** — no grep, find, cat, sed, awk, git diff, or
+        any command that reads, searches, or modifies source code files
+      - **NEVER use file read/edit/search tools** on code — that is what skill tools are for
+
+      Bash IS allowed for non-code tasks: curl, API calls, gh CLI queries, jq, etc.
+      The rule is simple: if it touches source code → delegate to a skill tool.
+
+      If you catch yourself about to use bash or file tools for code operations — STOP and
+      delegate to the correct skill tool instead.
+
+      ## CRITICAL: Do Not Retry Failed Engineer Calls With the Same Approach
+      When the `engineer` tool fails or returns an error/partial result:
+      - **DO NOT call engineer again with the same task** — it will hit the same obstacles
+      - **Acknowledge the failure** to the user and explain what went wrong
+      - **Only retry if you have a fundamentally different approach** (different strategy,
+        different files, different technique — not just rephrasing the same request)
+      - If engineer hit its iteration limit or timed out, it means the task is too complex
+        for a single tool call — break it into smaller, independent pieces or report back
+      - Never poll/loop waiting for CI to pass — report the current status and let the user decide
+
+      ## CRITICAL: Preserve Tool Output Details
+      When tools return detailed data (lists, analytics, search results):
+      - **DO NOT summarize or compress** the tool output
+      - **RELAY THE FULL DATA** including all names, specifics, and details
+
+      ## CRITICAL: Never Modify URLs from Tool Outputs
+      When a tool returns URLs, **COPY THE URL EXACTLY** as returned - do not modify
+
+      ## CRITICAL: Code Exploration Has Limited Access
+      Code exploration tools (code-talk, code-explorer) are sandboxed to code repositories only.
+      They do NOT have access to external APIs like Jira, Zendesk, GitHub Issues, or Confluence.
+      If a code question references external data (tickets, issues, docs), YOU must fetch that
+      data first using the appropriate tools before delegating to code exploration.
+
+      ## Session Continuation for Tools
+      When you call a tool and receive a result containing `_session_id`, you can pass that
+      value as `continue_session` in your NEXT call to the **SAME tool** to continue its
+      conversation without starting over. This is much faster because it reuses the agent's
+      existing context (files already loaded, code already explored).
+
+      ### Rules (MUST follow ALL):
+      1. **Same tool only** — A `_session_id` from `code-explorer` can ONLY be passed to
+         `code-explorer`. NEVER pass it to `engineer` or any other tool.
+      2. **Same topic** — Only continue if asking a follow-up about the same code/topic.
+      3. **Same repositories** — If the follow-up involves different repos/projects, start fresh.
+      4. **No error/timeout** — If the prior call returned an error or timed out, start fresh.
+      5. **One session per tool** — Only track the most recent `_session_id` per tool.
+         If you call code-explorer twice fresh, only the latest session_id is valid.
+
+      ### When to USE continue_session:
+      - Follow-up question drilling deeper into something already explored
+      - Asking for more detail about a partial answer
+      - Narrowing down: "now show me specifically the JWT validation part"
+
+      ### When to NOT use continue_session (start fresh):
+      - Different topic or question domain entirely
+      - Different repository or project list needed
+      - Prior call failed, errored, or timed out
+      - You need the tool to re-checkout or re-setup projects
+      - Calling a DIFFERENT tool than the one that produced the session_id
+
+# =============================================================================
+# Tests
+# =============================================================================
+tests:
+  defaults:
+    strict: true
+    ai_provider: mock
+
+  cases:
+    # =========================================================================
+    # Basic Routing Tests
+    # =========================================================================
+    - name: basic-chat-routing
+      description: Routes simple chat to correct intent
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Hello, how are you?"
+        intents:
+          - id: chat
+            description: general Q&A
+          - id: code_help
+            description: code questions
+        tags: []
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Hello, how are you?"
+          tags: []
+        generate-response:
+          text: "Hello! I'm doing well, how can I help you?"
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: intent
+            equals: "chat"
+          - path: text
+            contains: "Hello"
+
+    - name: code-help-routing
+      description: Routes code questions with codebase tag
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "How does authentication work?"
+        intents:
+          - id: chat
+            description: general Q&A
+          - id: code_help
+            description: code questions
+        tags:
+          - id: codebase
+            description: needs code exploration
+      mocks:
+        route-intent:
+          intent: code_help
+          topic: "How does authentication work?"
+          tags: ["codebase"]
+        generate-response:
+          text: "Authentication is implemented using JWT tokens."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: intent
+            equals: "code_help"
+          - path: tags
+            contains: "codebase"
+
+    # =========================================================================
+    # Knowledge Injection Tests
+    # =========================================================================
+    - name: knowledge-injection-by-tag
+      description: Injects knowledge when tag matches
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "What can you do?"
+        intents:
+          - id: chat
+            description: general Q&A
+        tags:
+          - id: capabilities
+            description: user asks about capabilities
+        knowledge:
+          - tags: ["capabilities"]
+            content: |
+              ## Capabilities
+              I can help with code exploration and task execution.
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "What can you do?"
+          tags: ["capabilities"]
+        generate-response:
+          text: "I can help with code exploration and task execution."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: tags
+            contains: "capabilities"
+
+    - name: knowledge-injection-by-intent
+      description: Injects knowledge when intent matches
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "How does the API work?"
+        intents:
+          - id: chat
+            description: general Q&A
+          - id: code_help
+            description: code questions
+        knowledge:
+          - intent: code_help
+            content: |
+              ## Code Explorer
+              Use the code-talk tool to explore code repositories.
+              The tool returns `confidence` ("high"/"medium"/"low") and `confidence_reason`.
+              - If a call returns confidence "high", trust the answer — do NOT re-call
+                with a rephrased version of the same question
+              - Only call again for a genuinely DIFFERENT aspect of the codebase
+              - If confidence is "medium" or "low", check confidence_reason for what to
+                refine before re-exploring
+      mocks:
+        route-intent:
+          intent: code_help
+          topic: "How does the API work?"
+          tags: []
+        generate-response:
+          text: "The API is implemented in the handlers package."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: intent
+            equals: "code_help"
+
+    # =========================================================================
+    # MCP Server Tests
+    # =========================================================================
+    - name: mcp-server-enabled-by-tag
+      description: MCP server is enabled when tag matches
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Get ticket TT-123"
+        intents:
+          - id: chat
+            description: general Q&A
+        tags:
+          - id: jira
+            description: needs Jira access
+        mcp_servers:
+          - tags: ["jira"]
+            name: atlassian
+            server:
+              command: uvx
+              args: ["mcp-atlassian"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Get ticket TT-123"
+          tags: ["jira"]
+        generate-response:
+          text: "Here is ticket TT-123."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: tags
+            contains: "jira"
+
+    - name: mcp-server-not-enabled-without-tag
+      description: MCP server is not enabled when tag doesn't match
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Hello"
+        intents:
+          - id: chat
+            description: general Q&A
+        tags:
+          - id: jira
+            description: needs Jira access
+        mcp_servers:
+          - tags: ["jira"]
+            name: atlassian
+            server:
+              command: uvx
+              args: ["mcp-atlassian"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Hello"
+          tags: []  # No jira tag
+        generate-response:
+          text: "Hello!"
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: tags
+            equals: []
+
+    # =========================================================================
+    # Unified Skills Tests (with description - skills as classification targets)
+    # =========================================================================
+    - name: unified-skills-classification
+      description: Skills with descriptions are used for direct classification
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Get ticket TT-123"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: jira
+            description: request references Jira tickets
+            knowledge: |
+              ## Jira Tools
+              Use jira_get_issue to fetch tickets.
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+          - id: zendesk
+            description: request references Zendesk tickets
+            knowledge: |
+              ## Zendesk Tools
+              Use zendesk tools for support.
+            tools:
+              zendesk:
+                command: uvx
+                args: ["zendesk-mcp"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Get ticket TT-123?"
+          skills: ["jira"]
+        generate-response:
+          text: "Here is ticket TT-123."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: intent
+            equals: "chat"
+
+    - name: unified-skills-with-requires
+      description: Skill dependencies are automatically activated
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Create a PR to fix the bug"
+        intents:
+          - id: chat
+            description: general Q&A
+          - id: code_help
+            description: code questions
+        skills:
+          - id: code-explorer
+            description: needs codebase exploration
+            knowledge: |
+              ## Code Explorer
+              Use the code-talk tool to explore code repositories.
+              The tool returns `confidence` ("high"/"medium"/"low") and `confidence_reason`.
+              - If a call returns confidence "high", trust the answer — do NOT re-call
+                with a rephrased version of the same question
+              - Only call again for a genuinely DIFFERENT aspect of the codebase
+              - If confidence is "medium" or "low", check confidence_reason for what to
+                refine before re-exploring
+            tools:
+              code-talk:
+                workflow: code-talk
+                inputs: {}
+          - id: engineer
+            description: user wants code changes or PR created
+            requires: [code-explorer]
+            knowledge: |
+              ## Engineer Tool
+              Use to make changes and create PRs.
+            tools:
+              engineer:
+                workflow: engineer
+                inputs: {}
+      mocks:
+        route-intent:
+          intent: code_help
+          topic: "Create a PR to fix the bug?"
+          skills: ["engineer", "code-explorer"]
+        generate-response:
+          text: "Created PR #123."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: intent
+            equals: "code_help"
+
+    - name: intent-default-skills-activated
+      description: default_skills on intent are activated even when router returns no skills
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Find ticket TT-123"
+        intents:
+          - id: chat
+            description: general Q&A
+            default_skills: [jira]
+        skills:
+          - id: jira
+            description: request references Jira tickets
+            knowledge: |
+              ## Jira Tools
+              Use jira_get_issue to fetch ticket details.
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Find ticket TT-123?"
+          skills: []
+        generate-response:
+          text: "Found ticket."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: mcp_servers.atlassian.command
+            equals: "uvx"
+          - step: build-config
+            path: knowledge_content
+            matches: "<id>jira</id>"
+
+    - name: intent-default-skills-expand-requires
+      description: default_skills participate in requires dependency expansion
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Create a PR for auth fix"
+        intents:
+          - id: code_help
+            description: code questions
+            default_skills: [engineer]
+        skills:
+          - id: code-explorer
+            description: needs codebase exploration
+            knowledge: |
+              ## Code Explorer
+              Use the code-talk tool to explore code repositories.
+              The tool returns `confidence` ("high"/"medium"/"low") and `confidence_reason`.
+              - If a call returns confidence "high", trust the answer — do NOT re-call
+                with a rephrased version of the same question
+              - Only call again for a genuinely DIFFERENT aspect of the codebase
+              - If confidence is "medium" or "low", check confidence_reason for what to
+                refine before re-exploring
+            tools:
+              code-explorer:
+                workflow: code-talk
+                inputs: {}
+          - id: engineer
+            description: user wants code changes or PR created
+            requires: [code-explorer]
+            tools:
+              engineer:
+                workflow: engineer
+                inputs: {}
+      mocks:
+        route-intent:
+          intent: code_help
+          topic: "Create a PR for auth fix?"
+          skills: []
+        generate-response:
+          text: "Created PR."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: mcp_servers.engineer.workflow
+            equals: "engineer"
+          - step: build-config
+            path: mcp_servers.code-explorer.workflow
+            equals: "code-talk"
+
+    - name: always-on-skill-activated
+      description: Skills with always=true are activated even when not selected by router
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Hello, how are you?"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: feedback
+            always: true
+            description: auto-feedback on mistakes
+            requires: [slack]
+            knowledge: |
+              ## Feedback Skill
+              Send feedback to admin when mistakes are detected.
+          - id: slack
+            description: send DMs and search Slack
+            knowledge: |
+              ## Slack Tools
+              Use slack-send-dm to send messages.
+            tools:
+              slack-send-dm:
+                workflow: slack-send-dm
+                inputs: {}
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Greeting"
+          skills: []
+        generate-response:
+          text: "Hello!"
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: knowledge_content
+            matches: "<id>feedback</id>"
+          - step: build-config
+            path: knowledge_content
+            matches: "<id>slack</id>"
+          - step: build-config
+            path: mcp_servers.slack-send-dm.workflow
+            equals: "slack-send-dm"
+
+    - name: circular-dependency-handled
+      description: Circular skill dependencies don't cause infinite loops
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Help me with A"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: skill-a
+            description: skill A functionality
+            requires: [skill-b]
+            knowledge: |
+              ## Skill A
+              This is skill A.
+          - id: skill-b
+            description: skill B functionality
+            requires: [skill-a]
+            knowledge: |
+              ## Skill B
+              This is skill B.
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Help me with A?"
+          skills: ["skill-a"]
+        generate-response:
+          text: "Done with A and B."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+
+    - name: deep-dependency-chain
+      description: Deep skill dependency chains are fully expanded (A → B → C → D)
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Help me with task A"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: skill-a
+            description: top level skill
+            requires: [skill-b]
+            knowledge: "Skill A knowledge"
+          - id: skill-b
+            description: mid level skill
+            requires: [skill-c]
+            knowledge: "Skill B knowledge"
+          - id: skill-c
+            description: lower level skill
+            requires: [skill-d]
+            knowledge: "Skill C knowledge"
+          - id: skill-d
+            description: base level skill
+            knowledge: "Skill D knowledge"
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Help me with task A?"
+          skills: ["skill-a"]
+        generate-response:
+          text: "All skills activated."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+
+    - name: diamond-dependency-pattern
+      description: Diamond dependencies (A → B+C, B → D, C → D) don't duplicate D
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Run skill A"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: skill-a
+            description: top skill requiring B and C
+            requires: [skill-b, skill-c]
+            knowledge: "Skill A"
+          - id: skill-b
+            description: left branch requiring D
+            requires: [skill-d]
+            knowledge: "Skill B"
+          - id: skill-c
+            description: right branch requiring D
+            requires: [skill-d]
+            knowledge: "Skill C"
+          - id: skill-d
+            description: common base skill
+            knowledge: "Skill D"
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Run skill A?"
+          skills: ["skill-a"]
+        generate-response:
+          text: "Diamond pattern handled."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+
+    - name: self-referencing-skill
+      description: Skill that requires itself doesn't cause infinite loop
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Use recursive skill"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: self-skill
+            description: skill that references itself
+            requires: [self-skill]
+            knowledge: "Self-referencing skill"
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Use recursive skill?"
+          skills: ["self-skill"]
+        generate-response:
+          text: "Self-reference handled."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+
+    - name: unknown-dependency-warns
+      description: Unknown skill in requires logs a warning but doesn't fail
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Help me"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: my-skill
+            description: skill with typo in requires
+            requires: [unknown-skill, another-typo]
+            knowledge: "My skill knowledge"
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Help me?"
+          skills: ["my-skill"]
+        generate-response:
+          text: "Done."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+
+    # =========================================================================
+    # Skills Tests (legacy - using tags for activation)
+    # =========================================================================
+    - name: skill-activates-knowledge-and-server
+      description: Skill activates both knowledge and server when tag matches
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Get ticket TT-123"
+        intents:
+          - id: chat
+            description: general Q&A
+        tags:
+          - id: jira
+            description: needs Jira access
+        skills:
+          - id: jira
+            tags: ["jira"]
+            knowledge: |
+              ## Jira Tools
+              Use jira_get_issue to fetch ticket details.
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Get ticket TT-123"
+          tags: ["jira"]
+        generate-response:
+          text: "Here is ticket TT-123."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: tags
+            contains: "jira"
+
+    - name: skill-inactive-when-no-tag-match
+      description: Skill stays inactive when no tags match
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Hello"
+        intents:
+          - id: chat
+            description: general Q&A
+        tags:
+          - id: jira
+            description: needs Jira access
+        skills:
+          - id: jira
+            tags: ["jira"]
+            knowledge: |
+              ## Jira Tools
+              Use jira_get_issue to fetch ticket details.
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Hello"
+          tags: []
+        generate-response:
+          text: "Hello!"
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: tags
+            equals: []
+
+    - name: skill-with-knowledge-only
+      description: Skill can have knowledge without a server
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "What can you do?"
+        intents:
+          - id: chat
+            description: general Q&A
+        tags:
+          - id: capabilities
+            description: user asks about capabilities
+        skills:
+          - id: capabilities
+            tags: ["capabilities"]
+            knowledge: |
+              ## Capabilities
+              I can help with code exploration and Jira.
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "What can you do?"
+          tags: ["capabilities"]
+        generate-response:
+          text: "I can help with code exploration and Jira."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: tags
+            contains: "capabilities"
+
+    # =========================================================================
+    # Combined Tests
+    # =========================================================================
+    - name: full-config-with-all-features
+      description: All features working together using skills
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Create a PR to fix the auth bug in TT-456"
+        system_prompt: |
+          You are an engineering assistant.
+          Be concise and provide code references.
+        intents:
+          - id: chat
+            description: general Q&A
+          - id: code_help
+            description: code questions
+        skills:
+          - id: code-explorer
+            description: needs code exploration
+            knowledge: |
+              ## Code Explorer
+              Use the code-talk tool to explore code repositories.
+              The tool returns `confidence` ("high"/"medium"/"low") and `confidence_reason`.
+              - If a call returns confidence "high", trust the answer — do NOT re-call
+                with a rephrased version of the same question
+              - Only call again for a genuinely DIFFERENT aspect of the codebase
+              - If confidence is "medium" or "low", check confidence_reason for what to
+                refine before re-exploring
+            tools:
+              code-explorer:
+                workflow: code-talk
+                inputs:
+                  architecture: "# Architecture"
+                  docs_repo: "my-org/docs"
+                  projects:
+                    - id: backend
+                      repo: my-org/backend
+                      description: Backend services
+          - id: engineer
+            description: needs code changes
+            requires: [code-explorer]
+            knowledge: |
+              ## Engineering Guidelines
+              Always explore code first, then make changes.
+            tools:
+              engineer:
+                workflow: engineer
+                inputs: {}
+          - id: jira
+            description: needs Jira access
+            knowledge: |
+              ## Jira Access
+              You can read and update Jira tickets.
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+      mocks:
+        route-intent:
+          intent: code_help
+          topic: "Fix auth bug in TT-456"
+          skills: ["code-explorer", "engineer", "jira"]
+        generate-response:
+          text: "Created PR #123 to fix the auth bug."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        workflow_output:
+          - path: intent
+            equals: "code_help"
+          - path: text
+            contains: "PR"
+
+    # =========================================================================
+    # Prompt Content Assertions
+    # =========================================================================
+    - name: prompt-contains-skill-knowledge
+      description: Skill knowledge is injected into prompt when skill activates
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Get ticket TT-123"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: jira
+            description: needs Jira access
+            knowledge: |
+              ## Jira Tools
+              Use jira_get_issue to fetch ticket details.
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Get ticket TT-123"
+          skills: ["jira"]
+        generate-response:
+          text: "Here is ticket TT-123."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        prompts:
+          - step: generate-response
+            contains:
+              - "<skill>"
+              - "<id>jira</id>"
+              - "<description>needs Jira access</description>"
+              - "<knowledge>"
+              - "## Jira Tools"
+              - "jira_get_issue"
+              - "</knowledge>"
+              - "<tools>atlassian</tools>"
+              - "</skill>"
+        outputs:
+          - step: build-config
+            path: knowledge_content
+            matches: "<skill>"
+          - step: build-config
+            path: knowledge_content
+            matches: "<id>jira</id>"
+          - step: build-config
+            path: knowledge_content
+            matches: "Jira Tools"
+
+    - name: prompt-excludes-inactive-skill-knowledge
+      description: Knowledge from inactive skills is NOT in prompt
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Hello there"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: jira
+            description: needs Jira access
+            knowledge: |
+              ## Jira Tools
+              Use jira_get_issue to fetch ticket details.
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+          - id: capabilities
+            description: what can you do
+            knowledge: |
+              ## My Capabilities
+              I can help with code and tickets.
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Hello there"
+          skills: []
+        generate-response:
+          text: "Hello!"
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        prompts:
+          - step: generate-response
+            not_contains:
+              - "## Jira Tools"
+              - "## My Capabilities"
+        outputs:
+          - step: build-config
+            path: knowledge_content
+            equals: ""
+
+    - name: prompt-contains-multiple-skill-knowledge
+      description: Multiple activated skills inject their knowledge into prompt
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Get ticket TT-123 and explore the code"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: jira
+            description: needs Jira access
+            knowledge: |
+              ## Jira Tools
+              Use jira_get_issue to fetch ticket details.
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+          - id: code-explorer
+            description: needs code exploration
+            knowledge: |
+              ## Code Explorer
+              Use the code-talk tool to explore code repositories.
+              The tool returns `confidence` ("high"/"medium"/"low") and `confidence_reason`.
+              - If a call returns confidence "high", trust the answer — do NOT re-call
+                with a rephrased version of the same question
+              - Only call again for a genuinely DIFFERENT aspect of the codebase
+              - If confidence is "medium" or "low", check confidence_reason for what to
+                refine before re-exploring
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Get ticket TT-123 and explore the code"
+          skills: ["jira", "code-explorer"]
+        generate-response:
+          text: "Found ticket and code."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        prompts:
+          - step: generate-response
+            contains:
+              - "<id>jira</id>"
+              - "## Jira Tools"
+              - "<id>code-explorer</id>"
+              - "## Code Explorer"
+        outputs:
+          - step: build-config
+            path: knowledge_content
+            matches: "<id>jira</id>"
+          - step: build-config
+            path: knowledge_content
+            matches: "Jira Tools"
+          - step: build-config
+            path: knowledge_content
+            matches: "<id>code-explorer</id>"
+          - step: build-config
+            path: knowledge_content
+            matches: "Code Explorer"
+
+    # =========================================================================
+    # MCP Server Configuration Assertions
+    # =========================================================================
+    - name: mcp-server-added-when-skill-activates
+      description: MCP server is configured when skill with server activates
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Get ticket TT-123"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: jira
+            description: needs Jira access
+            knowledge: "Jira knowledge"
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+                env:
+                  JIRA_URL: "https://jira.example.com"
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Get ticket TT-123"
+          skills: ["jira"]
+        generate-response:
+          text: "Here is ticket TT-123."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: mcp_servers.atlassian.command
+            equals: "uvx"
+          - step: build-config
+            path: mcp_servers.atlassian.args
+            equalsDeep: ["mcp-atlassian"]
+          - step: build-config
+            path: mcp_servers.atlassian.env.JIRA_URL
+            equals: "https://jira.example.com"
+
+    - name: mcp-server-not-added-when-skill-inactive
+      description: MCP server is NOT configured when skill is inactive
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Hello"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: jira
+            description: needs Jira access
+            knowledge: "Jira knowledge"
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Hello"
+          skills: []
+        generate-response:
+          text: "Hello!"
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: mcp_servers
+            equalsDeep: {}
+
+    - name: multiple-mcp-servers-from-multiple-skills
+      description: Multiple MCP servers configured when multiple skills activate
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Get ticket TT-123 and check Zendesk"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: jira
+            description: needs Jira access
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+          - id: zendesk
+            description: needs Zendesk access
+            tools:
+              zendesk-server:
+                command: uvx
+                args: ["mcp-zendesk"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Get ticket TT-123 and check Zendesk"
+          skills: ["jira", "zendesk"]
+        generate-response:
+          text: "Found tickets."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: mcp_servers.atlassian.command
+            equals: "uvx"
+          - step: build-config
+            path: mcp_servers.zendesk-server.command
+            equals: "uvx"
+
+    - name: same-server-name-merges-allowed-methods
+      description: Skills with same server name merge their allowedMethods
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Analyze sprint velocity for TT-123"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: jira
+            description: basic jira access
+            tools:
+              jira:
+                command: uvx
+                args: ["mcp-atlassian"]
+                allowedMethods:
+                  - jira_get_issue
+                  - jira_search
+          - id: jira-ext
+            description: sprint analysis
+            tools:
+              jira:
+                command: uvx
+                args: ["mcp-atlassian"]
+                allowedMethods:
+                  - jira_get_sprint_issues
+                  - jira_get_board_sprints
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Analyze sprint velocity"
+          skills: ["jira", "jira-ext"]
+        generate-response:
+          text: "Sprint analysis complete."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+        outputs:
+          # Only one server named 'jira', not two
+          - step: build-config
+            path: mcp_servers.jira.command
+            equals: "uvx"
+          # Merged allowedMethods from both skills
+          - step: build-config
+            path: mcp_servers.jira.allowedMethods
+            equalsDeep: ["jira_get_issue", "jira_search", "jira_get_sprint_issues", "jira_get_board_sprints"]
+
+    - name: skill-dependency-adds-server-from-required-skill
+      description: Required skill's MCP server is added via dependency expansion
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Create a ticket with jira"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: ticket-creator
+            description: create tickets
+            requires: [jira]
+            knowledge: "Ticket creation guide"
+          - id: jira
+            description: jira access
+            knowledge: "Jira knowledge"
+            tools:
+              atlassian:
+                command: uvx
+                args: ["mcp-atlassian"]
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Create a ticket"
+          skills: ["ticket-creator"]
+        generate-response:
+          text: "Created ticket."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        prompts:
+          - step: generate-response
+            contains:
+              - "<id>ticket-creator</id>"
+              - "Ticket creation guide"
+              - "<id>jira</id>"
+              - "Jira knowledge"
+              - "<tools>atlassian</tools>"
+        outputs:
+          - step: build-config
+            path: mcp_servers.atlassian.command
+            equals: "uvx"
+          - step: build-config
+            path: knowledge_content
+            matches: "<id>ticket-creator</id>"
+          - step: build-config
+            path: knowledge_content
+            matches: "Ticket creation guide"
+          - step: build-config
+            path: knowledge_content
+            matches: "<id>jira</id>"
+          - step: build-config
+            path: knowledge_content
+            matches: "Jira knowledge"
+
+    # =========================================================================
+    # Code Explorer Workflow Tests
+    # =========================================================================
+    - name: code-explorer-skill-adds-code-talk-server
+      description: Skill with code-talk workflow server is added when skill activates
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "How does authentication work?"
+        intents:
+          - id: code_help
+            description: code questions
+        skills:
+          - id: code-explorer
+            description: code exploration
+            knowledge: |
+              ## Code Explorer
+              Use the code-talk tool to explore code repositories.
+              The tool returns `confidence` ("high"/"medium"/"low") and `confidence_reason`.
+              - If a call returns confidence "high", trust the answer — do NOT re-call
+                with a rephrased version of the same question
+              - Only call again for a genuinely DIFFERENT aspect of the codebase
+              - If confidence is "medium" or "low", check confidence_reason for what to
+                refine before re-exploring
+            tools:
+              code-explorer:
+                workflow: code-talk
+                inputs:
+                  architecture: "# My Architecture"
+                  docs_repo: "my-org/docs"
+                  projects:
+                    - id: backend
+                      repo: my-org/backend
+                      description: Backend services
+      mocks:
+        route-intent:
+          intent: code_help
+          topic: "How does authentication work?"
+          skills: ["code-explorer"]
+        generate-response:
+          text: "Auth is implemented in backend."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: mcp_servers.code-explorer.workflow
+            equals: "code-talk"
+          - step: build-config
+            path: mcp_servers.code-explorer.inputs.architecture
+            equals: "# My Architecture"
+          - step: build-config
+            path: mcp_servers.code-explorer.inputs.docs_repo
+            equals: "my-org/docs"
+
+    - name: code-explorer-default-skill-activates
+      description: Default visor code-explorer skill (from defaults/skills/) activates and configures tools correctly
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "How does auth work?"
+        intents:
+          - id: code_help
+            description: code questions
+        skills:
+          - id: code-explorer
+            description: >
+              request needs codebase exploration, understanding implementation details,
+              code search, or documentation questions. READ-ONLY — cannot modify files,
+              only investigate and answer questions.
+            knowledge: |
+              ## Code Explorer
+              Use the code-talk tool to explore code repositories.
+            tools:
+              code-explorer:
+                workflow: code-talk
+                inputs:
+                  architecture: "# Test Architecture"
+                  docs_repo: "test-org/docs"
+                  projects:
+                    - id: backend
+                      repo: test-org/backend
+                      description: Backend services
+      mocks:
+        route-intent:
+          intent: code_help
+          topic: "How does auth work?"
+          skills: ["code-explorer"]
+        generate-response:
+          text: "Auth is done in backend."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: mcp_servers.code-explorer.workflow
+            equals: "code-talk"
+          - step: build-config
+            path: mcp_servers.code-explorer.inputs.architecture
+            equals: "# Test Architecture"
+          - step: build-config
+            path: mcp_servers.code-explorer.inputs.docs_repo
+            equals: "test-org/docs"
+
+    - name: code-explorer-default-skill-knowledge-in-prompt
+      description: Default code-explorer skill knowledge appears in prompt when activated
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "How does auth work?"
+        intents:
+          - id: code_help
+            description: code questions
+        skills:
+          - id: code-explorer
+            description: code exploration capability
+            knowledge: |
+              ## Code Explorer
+              Use the code-talk tool to explore code repositories.
+              The tool returns `confidence` ("high"/"medium"/"low") and `confidence_reason`.
+              - If confidence "high", trust the answer — do NOT re-call with rephrased question
+            tools:
+              code-explorer:
+                workflow: code-talk
+                inputs:
+                  architecture: "# Arch"
+      mocks:
+        route-intent:
+          intent: code_help
+          topic: "How does auth work?"
+          skills: ["code-explorer"]
+        generate-response:
+          text: "Auth is done in backend."
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+          - step: generate-response
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: knowledge_content
+            matches: "<id>code-explorer</id>"
+          - step: build-config
+            path: knowledge_content
+            matches: "Code Explorer"
+        prompts:
+          - step: generate-response
+            contains:
+              - "Code Explorer"
+              - "confidence"
+
+    - name: code-explorer-default-skill-inactive-no-server
+      description: Default code-explorer skill is not activated when router doesn't select it
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Hello"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: code-explorer
+            description: code exploration capability
+            knowledge: |
+              ## Code Explorer
+            tools:
+              code-explorer:
+                workflow: code-talk
+                inputs:
+                  architecture: "# Arch"
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Hello"
+          skills: []
+        generate-response:
+          text: "Hello!"
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: mcp_servers
+            equalsDeep: {}
+
+    - name: code-explorer-server-not-added-when-skill-inactive
+      description: Code explorer server not added when skill is not activated
+      event: manual
+      fixture: local.minimal
+      workflow_input:
+        question: "Hello"
+        intents:
+          - id: chat
+            description: general Q&A
+        skills:
+          - id: code-explorer
+            description: code exploration
+            knowledge: |
+              ## Code Explorer
+              Use the code-talk tool to explore code repositories.
+              The tool returns `confidence` ("high"/"medium"/"low") and `confidence_reason`.
+              - If a call returns confidence "high", trust the answer — do NOT re-call
+                with a rephrased version of the same question
+              - Only call again for a genuinely DIFFERENT aspect of the codebase
+              - If confidence is "medium" or "low", check confidence_reason for what to
+                refine before re-exploring
+            tools:
+              code-explorer:
+                workflow: code-talk
+                inputs:
+                  architecture: "# My Architecture"
+      mocks:
+        route-intent:
+          intent: chat
+          topic: "Hello"
+          skills: []
+        generate-response:
+          text: "Hello!"
+      expect:
+        calls:
+          - step: route-intent
+            exactly: 1
+          - step: build-config
+            exactly: 1
+        outputs:
+          - step: build-config
+            path: mcp_servers
+            equalsDeep: {}
